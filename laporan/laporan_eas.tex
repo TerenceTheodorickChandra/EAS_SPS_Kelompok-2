@@ -1,0 +1,193 @@
+\documentclass[conference,a4paper]{IEEEtran}
+\usepackage[utf8]{inputenc}
+\usepackage[indonesian]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{cite}
+\usepackage{url}
+\graphicspath{{../figures/}}
+\newcommand{\tabsmall}{\scriptsize\setlength{\tabcolsep}{3pt}}
+
+\begin{document}
+
+\title{Physics-Informed Neural Network untuk Sinyal Larik Sensor Gas MOX: Identifikasi Sistem, Masalah Balik, dan PINN Waktu-Kontinu}
+
+\author{
+\IEEEauthorblockN{Terence Theodorick Chandra}
+\IEEEauthorblockA{NRP 2042251058\\Departemen Teknik Instrumentasi\\Fakultas Vokasi, ITS}
+\and
+\IEEEauthorblockN{Ibeth Novvalent Hizbu\\Syawallullah Santos}
+\IEEEauthorblockA{NRP 2042251063\\Departemen Teknik Instrumentasi\\Fakultas Vokasi, ITS}
+\and
+\IEEEauthorblockN{Adzikra Maulana\\Fabiano Ramadhan}
+\IEEEauthorblockA{NRP 2042251069\\Departemen Teknik Instrumentasi\\Fakultas Vokasi, ITS}
+}
+
+\maketitle
+
+\begin{abstract}
+Tiga materi SPS (konvolusi, DFT, filter digital) kami implementasikan sendiri dan kami pakai untuk menyiapkan sinyal tiga dataset larik sensor gas UCI. Di atasnya kami membangun tiga model PINN dengan PyTorch: (P1) identifikasi parameter sensor MOX orde satu dengan simulasi ODE terdiferensiasi dan \emph{multiple shooting}; (P2) penaksir konsentrasi dengan residual ODE sebagai regularisasi; (P3) PINN waktu-kontinu dengan turunan \texttt{torch.autograd} dan masukan laten bersama untuk 16 sensor. Model P1 mencapai median $R^2_{\rm uji}=0{,}875$; kanal yang gagal disebabkan drift baseline dan solusi ``persistensi'' pada \emph{multiple shooting}. Pada P2 suku fisika membantu hanya saat label sangat sedikit: dengan 3\,\% label, RMSE CO turun dari $182\pm45$ menjadi $110\pm14$~ppm ($\lambda=0{,}01$, dipilih dengan validasi), sedangkan dengan label penuh RMSE naik dari 31 ke 110~ppm pada $\lambda=1$. Batas bawahnya ditentukan oleh bias model fisika P1; residual yang dibatasi pada sensor yang dimodelkan baik menurunkan batas itu ke 92~ppm. Pada P3 kecocokan waktu sangat baik ($R^2>0{,}99$) dan $\tau_i$ stabil antar-sampel (median CV 0,11), tetapi rasio amplitudo di $f_b$ 2--4 kali prediksi orde satu: modulasi aliran tidak hanya bekerja lewat konsentrasi.
+\end{abstract}
+
+\section{Pendahuluan}
+PINN menambahkan residual persamaan fisika ke fungsi rugi jaringan saraf \cite{raissi2019,karniadakis2021}:
+\begin{equation}
+\mathcal{L}(\theta)=\tfrac{1}{N_d}\textstyle\sum_{n\in\mathcal D}\|\hat y_\theta(n)-y(n)\|^2+\lambda\,\tfrac{1}{N_r}\sum_{n\in\mathcal R}\|\mathcal F[\hat y_\theta](n)\|^2 .
+\label{eq:loss}
+\end{equation}
+Sensor MOX bereaksi jauh lebih lambat daripada perubahan konsentrasi gas, sehingga menaksir konsentrasi secara cepat adalah masalah balik dinamik \cite{fonollosa2015}. Laporan ini menguji kapan suku fisika pada \eqref{eq:loss} membantu dan kapan merugikan, dengan model fisika yang sengaja sederhana.
+
+\section{Data dan Prapemrosesan}
+\subsection{Dataset}
+UCI 322 (doi:10.24432/C5WP4C) \cite{fonollosa2015}: 16 sensor MOX, 100~Hz, $\approx$11,7~jam set point etilena dan CO/CH$_4$ yang berubah acak tiap 80--120~s. UCI 308 (doi:10.24432/C5BG7G) \cite{ziyatdinov2015}: 58 pengukuran $\times$ 16 sensor $\times$ 7500 titik pada 25~Hz, 12 kelas. UCI 270 (doi:10.24432/C5MK6M) \cite{vergara2012,rodriguez2014}: 13\,910 sampel $\times$ 128 fitur, 10 batch selama 36 bulan. Semua angka Tabel~1 soal kami verifikasi ulang dan cocok (Tabel~\ref{tab:grid}; \texttt{part1\_metrics.json}). Untuk UCI 270, jumlah sampel per kode kelas (2565, 2926, 1641, 1936, 3009, 1833) cocok dengan artikel \cite{vergara2012} bila kode 1--6 = etanol, etilena, amonia, asetaldehida, aseton, toluena; pemetaan ini yang kami pakai. Rentang konsentrasi di berkas (mis.\ toluena 1--230~ppmv, beberapa gas turun ke 2,5~ppmv) memang tidak sama dengan tabel halaman UCI.
+
+\subsection{Temuan kualitas data UCI 322}
+Kanal~2 berkas etilena--CO bernilai $\le 0$ pada 19,8\,\% sampel dan berisi lonjakan sampai $2{,}8\times10^4$; kanal ini kami keluarkan, sehingga dipakai 15 kanal. Data $t<1200$~s (pemanasan, 0,21\,\% nilai $\le0$) tidak dipakai untuk pelatihan. Statistik cap waktu dan hasil interpolasi linear ke grid 100~Hz (nilai dengan cap sama dirata-rata dulu) ada di Tabel~\ref{tab:grid}. Selisih 0 dan 0,02~s muncul berpasangan dalam jumlah hampir sama, jadi jitter ini adalah pembulatan cap waktu, bukan sampel yang benar-benar hilang.
+
+\begin{table}[t]\centering\caption{Cap waktu UCI 322 (Bagian 1.1).}\label{tab:grid}
+{\tabsmall\input{tables/t1_grid.tex}}\end{table}
+
+\subsection{Spektrum dan desimasi (1.2--1.3)}
+PSD Welch (Hann, 50\,\% overlap, $N=2^{16}$, $\Delta f=1{,}5$~mHz, rentang 1200--24000~s, rerata dikurangi) menunjukkan 98,9--99,97\,\% daya kanal sehat berada di bawah 0,05~Hz (soal menyebut 98,4--99,97\,\%; batas bawah kami lebih tinggi, kemungkinan karena rentang yang dianalisis berbeda: soal memakai segmen 1200~s, kami 1200--24000~s), dan $f_{99}$ semua kanal $\le 58$~mHz (Tabel~\ref{tab:steps}, Gbr.~\ref{fig:psd}). Garis interferensi tajam ada di 39,99~Hz (SNR 9--12~dB di atas lantai derau pada ch1--ch8). Tanpa filter, desimasi 100$\to$10~Hz memetakan 39,99~Hz ke $|39{,}99-40|=0{,}013$~Hz, dan 10$\to$1~Hz juga ke 0,013~Hz: interferensi jatuh tepat di pita sinyal dan tidak dapat dipisahkan lagi. Seluruh derau broadband 0,5--50~Hz juga terlipat ke 0--0,5~Hz. Secara empiris, \emph{downsampling} langsung ch5 berbeda 2,0\,\% RMS dari hasil ber-AA.
+
+FIR lolos-rendah dirancang dengan jendela Kaiser (80~dB): tahap~1 (100$\to$10~Hz) 253 tap, $f_c=4$~Hz, pita henti $\ge5$~Hz; tahap~2 (10$\to$1~Hz) 253 tap, $f_c=0{,}4$~Hz, henti $\ge0{,}5$~Hz. Redaman minimum di atas Nyquist baru 80,4~dB untuk kedua tahap, riak pita lolos 0,002~dB (Gbr.~\ref{fig:aa}). Filter dipakai fasa nol (kompensasi tunda $(N-1)/2$, perpanjangan ganjil di tepi). Konvolusi kami cocok dengan \texttt{numpy.convolve} sampai $3\times10^{-12}$. Terhadap \texttt{scipy.signal.decimate} (FIR Hamming bawaan, fasa nol) galat maksimum 1,2--6,7 satuan konduktansi, yaitu $\le0{,}30\,\%$ rentang kanal; selisih ini berasal dari filter yang berbeda (lebar transisi dan redaman), bukan dari kesalahan implementasi. Cache 1~Hz dibangun dengan \texttt{eas\_data.cache\_322} (42\,088 dan 41\,791 titik). Set point tidak difilter (sinyal tangga) tetapi disampel.
+
+\begin{figure}[t]\centering
+\includegraphics[width=0.75\columnwidth]{p1_2_psd.png}
+\caption{PSD Welch sinyal 100~Hz (1200~s). Garis 40~Hz dan lantai derau berada di atas Nyquist 1~Hz.}\label{fig:psd}\end{figure}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p1_3_aa_filters.png}
+\caption{Respons magnitudo FIR anti-aliasing dua tahap.}\label{fig:aa}\end{figure}
+
+\subsection{Turunan Savitzky--Golay (1.4)}
+Koefisien SG diperoleh dari baris turunan pseudo-inverse matriks Vandermonde \cite{savitzky1964}; tepi diselesaikan dengan pencocokan polinomial (setara mode \emph{interp}), cocok dengan SciPy sampai $5\times10^{-13}$. Pada $\ln G$ ch5 100~Hz (600~s), derau turunan (std selisih terhadap referensi SG 10~s) untuk beda hingga pusat 0,386~s$^{-1}$; SG orde 2 dengan $W=51$ dan $W=201$ memberi 0,0053 dan 0,0014~s$^{-1}$, yaitu 70 dan 280 kali lebih kecil. Penguatan derau putih teoretis $\sqrt{\sum c_k^2}$ = 0,707 (beda hingga), 0,0095 dan 0,0012. Pada data 1~Hz selisihnya kecil (0,0042 vs 0,0035/0,0021 untuk $W=7/15$) karena AA sudah meredam derau; Bagian~3 memakai $W=11$.
+
+\subsection{Respons tangga (1.5)}
+Dari 391 perubahan set point (setelah $t\ge1200$~s), 296 transisi terisolasi (perubahan berikutnya $\ge75$~s, sebelumnya $\ge30$~s, hanya satu gas berubah). Model $y=y_0+A(1-e^{-(t-t_d)/\tau})u(t-t_d)$ dicocokkan dengan pencarian grid $(t_d,\tau)$ dan kuadrat terkecil linear untuk $(y_0,A)$; hanya fit dengan $R^2\ge0{,}9$ dipakai. Tunda juga ditaksir dari puncak korelasi silang antara turunan set point dan turunan $\ln G$ (penaksir respons impuls). Hasil per sensor ada di Tabel~\ref{tab:steps}; contohnya di Gbr.~\ref{fig:step}.
+
+\begin{table}[t]\centering\caption{Median $\tau^\pm$, tunda fit $t_d$, tunda korelasi silang $\ell$ terhadap set point CO/etilena, dan $f_{99}$ (Bagian 1.2, 1.5).}\label{tab:steps}
+{\tabsmall\input{tables/t1_steps.tex}}\end{table}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p1_5_step_fit.png}
+\caption{Contoh respons tangga turun dan model orde satu dengan tunda.}\label{fig:step}\end{figure}
+
+Hasil \emph{tidak} konsisten dengan $\tau_c=V/Q=12$~s jika chamber dianggap satu-satunya penyebab lambatnya respons: $\tau^-$ (24--70~s) dua sampai enam kali $\tau_c$, dan selalu $\tau^->\tau^+$ (desorpsi lebih lambat daripada adsorpsi). Tunda 14--26~s jauh lebih besar daripada tunda transport saluran. Kaskade chamber ($\tau_c=12$~s) dan sensor menghasilkan respons dengan tunda semu: model orde satu dengan tunda menyerap sebagian kelambatan chamber ke dalam $t_d$. Jadi $\tau_c$ hanya menjelaskan sebagian kecil dinamika; sisanya adalah kinetika permukaan sensor. Korelasi silang terhadap etilena memberi tunda hampir dua kali lipat dan puncak lebih rendah, karena etilena (0--20~ppm) memberi respons yang lebih lemah dan lebih lambat.
+
+\subsection{UCI 308 (1.6)}
+Pada sampel etanol 1\,\%vol (eth-1), jendela 40--170~s ($N=3250$, $T=130$~s) diberi detrend linear dan jendela Hann; resolusi $1/T=7{,}7$~mHz dan lebar lobus utama Hann $4/T=31$~mHz. \emph{Zero-padding} ke $2^{16}$ hanya menginterpolasi spektrum (jarak bin 0,38~mHz) tanpa menambah resolusi. Hasilnya $f_b=0{,}0740$~Hz (4,4 napas/menit) dengan harmonik di 0,148, 0,222, dan 0,296~Hz (rasio 2,00; 3,00; 4,01) (Gbr.~\ref{fig:308}). Komponen lambat dan cepat dipisahkan dengan Butterworth orde~3 (0,01~Hz LP; 0,07~Hz HP) yang kami rancang lewat transformasi bilinear dengan \emph{prewarping}, lalu difilter maju--mundur dengan keadaan awal tunak dan perpanjangan ganjil \cite{gustafsson1996}. Respons frekuensi, \texttt{sosfilt}, dan \texttt{sosfiltfilt} cocok dengan SciPy sampai $<3\times10^{-11}$.
+
+Rekonstruksi fitur 13 siklus (siklus sepanjang $1/f_b$ mulai dari onset paparan 13,5~s) berkorelasi tinggi tetapi tidak identik dengan \texttt{features.csv}: rerata LF per siklus terhadap \texttt{Alf} $r=0{,}93$ (skala LS 0,87); maksimum HF per siklus terhadap \texttt{Ahf} $r=0{,}91$ (skala 1,19). Selisihnya kami duga berasal dari definisi siklus dan filter yang tidak terdokumentasi lengkap di \cite{ziyatdinov2015} (mis.\ filter kausal, penanda siklus dari ventilator); kami tidak dapat mereproduksinya persis.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p1_6_uci308.png}
+\caption{UCI 308 eth-1: respons 16 sensor, spektrum rata-rata ternormalisasi, dan pemisahan LP/HP fasa nol.}\label{fig:308}\end{figure}
+
+\section{Model Fisika}
+\textbf{Chamber} (pers.~2 soal): $\tau_c\dot c_{\rm ch}=c_{\rm in}(t-t_d)-c_{\rm ch}$, $\tau_c=12$~s. Diskretisasi ZOH ($T_s=1$~s) memberi IIR orde satu dengan respons impuls $(1-a)a^k$, $a=e^{-1/12}$. Kami mengimplementasikannya sebagai konvolusi FFT di PyTorch dengan tunda pecahan (interpolasi linear), sehingga $t_d$ dapat dilatih.
+\textbf{Sensor MOX} (pers.~3): $\tau_i(\pm)\dot y_i=y_i^{\rm eq}-y_i$, $y_i^{\rm eq}=g_{0,i}+\beta_i\ln(1+k_{X,i}c_X+k_{E,i}c_E)$, dengan $y=\ln G$, $\tau^+$ dipakai bila $y^{\rm eq}>y$. Konsentrasi dinormalisasi (CO/600, C$_2$H$_4$/20); $\tau=\tau_{\min}+e^\theta$, $k,\beta=e^\theta$; Euler eksplisit dengan $\tau_{\min}=0{,}6$~s $>T_s/2$ sehingga selalu stabil.
+\textbf{Masukan laten} (pers.~4): $\tau_i\dot y_i=K_iu-y_i$, $u\ge0$ sama untuk 16 sensor.
+\textbf{EMA} (UCI 270): $e[k]=(1-\alpha)e[k-1]+\alpha(r[k]-r[k-1])$, $\tau=-T_s/\ln(1-\alpha)$.
+
+\section{Metode PINN}
+\subsection{P1: identifikasi sistem}
+Parameter $\{g_0,k_X,k_E,\beta,\tau^+,\tau^-\}$ per sensor (15 sensor) dan $t_d$ global dilatih dengan \emph{multiple shooting}: tiap iterasi diambil 64 jendela acak sepanjang $W$ detik dari [1200, 24000)~s; tiap jendela diinisialisasi dengan $y$ terukur, disimulasikan dengan Euler, lalu MSE terhadap data diminimalkan (Adam, lr 0,03, \emph{cosine}, 1500 iterasi, $\approx$1 menit). Evaluasi memakai \emph{free run} yang diinisialisasi ulang tiap 1000~s pada data latih dan uji [24000, akhir]~s. $g_0$ diinisialisasi dengan median $y$ saat kedua gas nol.
+
+\subsection{P2: masalah balik}
+Penaksir $\hat{\boldsymbol c}=f_\phi(\cdot)$ adalah MLP (1215--256--128--2, GELU, dropout 0,1, keluaran softplus $\ge0$) atas jendela berpusat $2H+1=81$~s dari 15 sensor ($\ln G$ distandardisasi). Target adalah konsentrasi chamber $c_{\rm ch}$ hasil \texttt{chamber\_response} dengan $t_d$ dari P1. Residual pers.~5 memakai parameter P1 yang dibekukan dan $\dot y_i$ dari SG ($W=11$). \textbf{Normalisasi}: $r_i$ dibagi simpangan baku $\dot y_i$ pada data latih, dan konsentrasi dibagi skala gas, sehingga kedua suku \eqref{eq:loss} tak berdimensi dan $\lambda$ dapat dibaca sebagai bobot relatif. Di awal pelatihan terukur $\mathcal L_{\rm data}\approx0{,}30$ dan $\mathcal L_{\rm fisika}\approx18$ (\texttt{L0} di JSON); jadi kedua suku seimbang pada $\lambda\approx0{,}017$, $\lambda\le10^{-3}$ berarti fisika lemah, dan $\lambda\ge0{,}1$ berarti fisika dominan. Label diambil sebagai blok 200~s berurutan (91 blok di rentang latih [1200, 19440)~s; fraksi 0,1 dan 0,03 berarti 9 dan 3 blok, dipilih acak per seed). Titik kolokasi diambil dari seluruh rentang latih, termasuk titik tak berlabel, tetapi \textbf{tidak dari masukan uji} pada grid utama. Validasi [19440, 24000)~s hanya dipakai untuk memilih $\lambda$. Pelatihan 2000 langkah AdamW (batch 256 label + 512 kolokasi), tanpa \emph{early stopping}, seed 2026--2028. Baseline (a): $\min_{\boldsymbol c\ge0}\sum_i r_i^2$ per titik (Adam pada $\boldsymbol c=\mathrm{softplus}(z)$); baseline (b): $\lambda=0$.
+
+\subsection{P3: PINN waktu-kontinu}
+Satu pengukuran UCI 308 di-AA (FIR Kaiser 127 tap, lolos $\le1{,}5$~Hz, henti $\ge2{,}5$~Hz) dan didesimasi ke 5~Hz, lalu tiap sensor dibagi nilai mutlak maksimumnya. \texttt{FourierNet} memetakan $t\mapsto[\hat y_1..\hat y_{16},u]$ melalui embedding Fourier (6 harmonik $f_b$ hasil DFT + 48 frekuensi acak $|\mathcal N(0,0{,}15^2)|$~Hz) dan MLP 3$\times$128 tanh. Residual $\tau_i\,\mathrm d\hat y_i/\mathrm dt-(K_iu-\hat y_i)$ dihitung dengan \texttt{torch.autograd.grad} (\texttt{is\_grads\_batched}, satu panggilan untuk 16 keluaran) pada 1024 titik kolokasi acak baru tiap iterasi. Ambiguitas ditangani dengan $u=\mathrm{softplus}(\cdot)/\max_t\mathrm{softplus}(\cdot)$ (maks $u=1$ pada grid 1501 titik), $K_i=\mathrm{softplus}(\kappa_i)>0$, dan $\tau_i=\tau_{\min}+e^{\theta_i}$ dengan $\tau_{\min}=0{,}5$~s. Bobot fisika ($\lambda=1$) dinaikkan linear selama 20\,\% awal; 4000 iterasi Adam ($\approx$4--6 menit per sampel di CPU). Tiga sampel beda kelas dipakai: eth-1, ace-1, dan ace-0.1-eth-1.
+
+\section{Hasil}
+\subsection{P1 (Bagian 2)}
+Tabel~\ref{tab:r2} memuat $R^2$ per sensor dan parameter. Sembilan dari 15 kanal mencapai $R^2_{\rm uji}\ge0{,}85$; median 0,875. $\tau$ hasil identifikasi berorde sama dengan Bagian~1.5 untuk kanal yang baik, tetapi sistematis lebih besar pada $\tau^+$ (mis.\ ch3: 23,0 vs 12,6~s). Penyebabnya: di Bagian~1.5 tunda $t_d$ bebas per transisi menyerap sebagian kelambatan, sedangkan di P1 kelambatan chamber dimodelkan eksplisit dengan $t_d=4{,}0$~s global. Ablasi (Tabel~\ref{tab:abl}) menunjukkan: $\tau$ asimetris sedikit lebih baik daripada simetris (MSE latih 10,1 vs 10,6$\times10^{-3}$); tanpa chamber, $t_d$ naik ke 12,2~s dan kecocokannya \emph{sama baik}. Artinya chamber orde satu dan tunda murni tidak dapat dibedakan dari data 1~Hz ini, karena keduanya hanya menambah fasa di pita $\le0{,}05$~Hz. $W=400$~s memperbaiki kanal terburuk (ch9: $-0{,}65\to0{,}03$).
+
+\begin{table}[t]\centering\caption{P1: $R^2$ free run, $\tau^\pm$ (s), $\tau$ Bagian 1.5 (naik/turun), $\beta$, dan pergeseran baseline uji$-$latih $\Delta g_0$.}\label{tab:r2}
+{\tabsmall\input{tables/t2_r2.tex}}\end{table}
+\begin{table}[t]\centering\caption{Ablasi P1 (rerata/median 15 kanal).}\label{tab:abl}
+{\tabsmall\input{tables/t2_ablation.tex}}\end{table}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p2_sim_vs_measured.png}
+\caption{Potongan uji 1000~s: kanal terbaik (ch1) dan terburuk (ch9).}\label{fig:p2}\end{figure}
+
+\textbf{Sensor dengan $R^2_{\rm uji}$ rendah} (ch9, ch10, ch13, ch14). (i) \emph{Drift}: baseline gas-nol ch9/ch10 naik 0,24--0,26 (dalam $\ln G$) dari latih ke uji, sedangkan $g_0$ konstan; bias residual uji (+0,21) hampir sama dengan pergeseran itu. Untuk ch13/ch14 rentang respons hanya 0,6 sehingga pergeseran $-0{,}1$ sudah menghabiskan sebagian besar varians. (ii) \emph{Kegagalan identifikasi}, bukan nonlinearitas: untuk ch9/ch10 optimizer memilih $\tau\approx230$--560~s, padahal fit tangga Bagian~1.5 memberi 40--70~s (Gbr.~\ref{fig:p2}). Dengan jendela pendek yang diinisialisasi dengan keadaan terukur, model yang ``diam'' ($\tau\to\infty$) adalah prediktor persistensi yang baik, sehingga \emph{multiple shooting} memilih solusi ini bila struktur model tidak cocok (drift dalam rentang latih). $W$ yang lebih panjang menghukum solusi ini, sesuai ablasi. (iii) \emph{Model kurang lengkap}: satu $g_0$ untuk 12 jam dan satu $\tau$ untuk semua amplitudo tidak menangkap drift lambat dan ketergantungan $\tau$ pada konsentrasi.
+
+\subsection{P2 (Bagian 3)}
+Tabel~\ref{tab:grid3} dan Gbr.~\ref{fig:heat} memuat grid lengkap (rerata $\pm$ simpangan baku 3 seed). Dengan \textbf{label penuh}, jaringan data-saja terbaik (CO 30,5~ppm, C$_2$H$_4$ 0,68~ppm, $R^2$ 0,96/0,99) dan setiap kenaikan $\lambda$ memperburuk hasil secara monoton sampai 110~ppm pada $\lambda=1$. Dengan \textbf{10\,\% label}, $\lambda$ hampir tidak berpengaruh pada CO (97--108~ppm) tetapi menghilangkan variansi antar-seed ($\pm18{,}9\to\pm0{,}9$ pada $\lambda=10^{-3}$). Dengan \textbf{3\,\% label} (3 blok = 600~s), jaringan data-saja gagal dan tidak stabil ($182\pm45$~ppm, $R^2<0$), sedangkan $\lambda=10^{-2}$ menurunkan galat ke $110\pm14$~ppm. Validasi memilih $\lambda^*=0$ untuk fraksi 1 dan 0,1, dan $\lambda^*=0{,}01$ untuk 0,03; pemilihan ini memakai rentang validasi, bukan label uji.
+
+Baseline (a), inversi fisika titik demi titik, memberi 115,7~ppm (CO) dan 4,05~ppm (C$_2$H$_4$) pada data uji, tetapi 74,2~ppm pada validasi. Semua kurva pada Gbr.~\ref{fig:heat} konvergen ke nilai ini ketika $\lambda$ membesar: suku fisika menarik penaksir ke solusi inversi model P1, beserta biasnya. Gbr.~\ref{fig:est} memperlihatkan bias itu: inversi fisika menaksir plateau 400~ppm sebagai $\approx150$~ppm.
+
+\textbf{Tunda efektif} dari puncak korelasi silang: 2~s (CO) dan 0~s (C$_2$H$_4$) untuk data-saja dengan label penuh, dan naik ke 6--7~s ketika fisika dominan (inversi fisika: 7 dan 4~s). Penaksir berjendela berpusat dapat ``melihat'' respons sensor sesudah titik $n$ sehingga mengompensasi kelambatan sensor; inversi fisika hanya memakai $y$ dan $\dot y$ pada titik $n$, dan $\dot y$ dari SG $W=11$ ikut menghaluskan.
+
+\textbf{Diagnostik}. (i) Residual hanya pada 11 sensor dengan $R^2_{\rm latih}\ge0{,}9$ di Bagian~2 (seleksi dari data latih) menurunkan RMSE CO menjadi $92\pm7$~ppm (3\,\%, $\lambda=0{,}01$) dan $81\pm4$~ppm (10\,\%, $\lambda=0{,}1$), lebih baik daripada data-saja pada fraksi yang sama. Inversi fisika pada subset ini pun turun ke 82,7~ppm. Untuk C$_2$H$_4$ hasilnya memburuk (4,6 vs 3,3~ppm), karena sensor yang dibuang (ch9, ch10, ch13, ch14) membawa informasi etilena. (ii) Residual \emph{juga} dievaluasi pada masukan uji tanpa label (varian transduktif, Tabel~\ref{tab:trans}) tidak membantu (113--115~ppm vs 110--115~ppm), sebab yang membatasi adalah bias model, bukan kurangnya titik kolokasi. \textbf{Grid utama tidak memakai masukan uji untuk residual.}
+
+\begin{table*}[t]\centering\caption{P2: RMSE dan $R^2$ uji, tunda efektif, dan RMSE validasi CO terhadap (fraksi label, $\lambda$); rerata$\pm$sb 3 seed.}\label{tab:grid3}
+{\tabsmall\input{tables/t3_grid.tex}}\end{table*}
+\begin{table}[t]\centering\caption{Fraksi 3\,\%: kolokasi hanya rentang latih vs ditambah masukan uji (RMSE, ppm).}\label{tab:trans}
+{\tabsmall\input{tables/t3_transductive.tex}}\end{table}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p3_rmse_heatmap.png}
+\caption{RMSE uji terhadap fraksi label dan $\lambda$.}\label{fig:heat}\end{figure}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p3_estimate_vs_true.png}
+\caption{Potongan uji 1200~s: konsentrasi chamber sebenarnya vs estimasi.}\label{fig:est}\end{figure}
+
+
+\subsection{P3 (Bagian 4)}
+Ketiga sampel dicocokkan dengan sangat baik (median $R^2=0{,}995$--0,997; $\mathcal L_{\rm data}\approx4\times10^{-4}$, $\mathcal L_{\rm fisika}\approx3\times10^{-4}$). Tabel~\ref{tab:tau4} dan Gbr.~\ref{fig:u} memuat $\tau_i$, $u(t)$, dan kecocokan $\hat y_i$. Sensor terbagi dua kelompok: enam sampai tujuh sensor (S3, S4, S6, S7, S8, S11, sebagian S15) berada di batas $\tau_{\min}$, sedangkan sisanya 6--28~s. $u(t)$ naik bertangga mengikuti tiap embusan selama paparan, lalu turun.
+
+\textbf{Pengaruh $\tau_{\min}$}. Sapuan pada eth-1 ($\tau_{\min}=0{,}1/0{,}5/2/5$~s) menunjukkan bahwa sensor cepat selalu menempel di batas (1, 6, 3, dan 5 sensor tepat di batas), dan sensor lambat ikut bergeser kurang lebih sebesar $\tau_{\min}$ (S1: 11,2; 15,0; 13,4; 16,5~s). Ini wujud ambiguitas sensor tercepat: $u$ yang ditaksir pada dasarnya adalah keluaran sensor tercepat, sehingga yang dapat diidentifikasi hanyalah kelambatan \emph{relatif} terhadap sensor itu. $\tau_{\min}$ yang lebih besar sedikit menaikkan $\mathcal L_{\rm data}$ ($6{,}4\to7{,}7\times10^{-4}$) karena $u$ ikut dihaluskan.
+
+\textbf{Validasi frekuensi} (Gbr.~\ref{fig:fv}). Rasio terukur $|Y_i(f_b)|/(K_i|U(f_b)|)$ dari komponen HP 0,07~Hz pada jendela 40--170~s rata-rata 2--4 kali nilai teori $1/\sqrt{1+(2\pi f_b\tau_i)^2}$, dan korelasi log-nya lemah ($r=0{,}25$--0,44). Contoh: S6 dan S7 ($\tau\approx\tau_{\min}$) punya rasio 2,7--3,9 padahal teori $\le1$. Model laten linear tidak menjelaskan kedalaman modulasi per sensor. Penjelasan fisis yang masuk akal: tiap embusan mengubah laju aliran sehingga mendinginkan elemen pemanas dan mengubah transport massa ke permukaan, dan efek itu berbeda per tipe sensor dan profil pemanas. Kecocokan waktu yang hampir sempurna di sini dicapai karena jaringan dan $u$ yang fleksibel mengakomodasi data, bukan karena model fisika benar. \textbf{Uji fasa} kurang peka untuk $2\pi f_b\tau\gg1$: fasa teori $-\arctan(2\pi f_b\tau)$ jenuh di $-\pi/2$ (untuk $\tau=10$~s sudah $-1{,}36$~rad, $\tau=25$~s $-1{,}49$~rad), sehingga perubahan $\tau$ yang besar hanya menggeser fasa beberapa derajat, di bawah ketidakpastian fasa DFT pada jendela 130~s dengan SNR rendah. Amplitudo masih turun $\propto1/\tau$ sehingga lebih informatif.
+
+\textbf{Stabilitas antar-sampel}. Median koefisien variasi $\tau_i$ adalah 0,11. Sensor di batas $\tau_{\min}$ tampak sangat stabil (CV $\le0{,}05$), tetapi itu artefak batas, bukan identifikasi. Sensor lambat cukup stabil (S1 0,09; S9 0,06; S13 0,09). S15 tidak stabil (CV 1,25) karena berpindah kelompok, dari 6,2~s (eth-1) ke 0,7~s (sampel aseton). Kesimpulannya, $\tau$ sensor lambat dapat diidentifikasi secara relatif dan berulang, sedangkan $\tau$ absolut dan $K_i$ tidak teridentifikasi tanpa batasan tambahan (skala $u$ dan $\tau_{\min}$ menentukan nilainya).
+
+\begin{table}[t]\centering\caption{P3: $\tau_i$ (s) untuk tiga sampel, CV, dan rasio amplitudo ukur/teori (eth-1).}\label{tab:tau4}
+{\tabsmall\input{tables/t4_tau.tex}}\end{table}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p4_u_and_fit.png}
+\caption{Atas: $u(t)$ untuk tiga sampel. Bawah: kecocokan sensor tercepat, median, dan terlambat.}\label{fig:u}\end{figure}
+\begin{figure}[t]\centering
+\includegraphics[width=\columnwidth]{p4_freq_validation.png}
+\caption{Validasi frekuensi: rasio amplitudo dan fasa di $f_b$ terhadap $\tau_i$.}\label{fig:fv}\end{figure}
+
+
+\subsection{Bonus: drift UCI 270}
+\textbf{B.1.} Dengan $T_s=0{,}01$~s (100~Hz \cite{vergara2012}), $\tau(\alpha)=-T_s/\ln(1-\alpha)$ memberi 9,99~s, 0,995~s, dan 0,095~s untuk $\alpha=0{,}001$, 0,01, dan 0,1. Fitur EMA naik dengan $\alpha=0{,}001$ paling dekat dengan nilai tunak (median korelasi $\ln\Delta R$--$\ln$EMA antar-sensor 0,89, vs 0,77 dan 0,69). Filter dengan $\tau\approx10$~s menjumlahkan selisih $r[k]-r[k-1]$ sepanjang jendela yang sebanding dengan durasi respons, sehingga puncaknya mendekati $\alpha\,\Delta R$. EMA cepat hanya mengikuti kemiringan maksimum (kinetika), bukan besar perubahan.
+
+\textbf{B.2--B.3.} Dari tiap gas dibuang $<1\,\%$ sampel pencilan dengan $\Delta R\le0$. Baseline data-saja adalah regresi ridge $\ln c$ atas $\ln\Delta R$ (16 sensor) yang dilatih di batch 1--2. Model fisika memakai decoder $\ln\Delta R_s=\alpha_s+\delta_s(b)+\beta_s\ln\hat c$ dengan $\delta_s(1)=0$, penalti kehalusan $\sum_b\|\delta(b{+}1)-\delta(b)\|^2$, dan $\ln\hat c$ laten untuk sampel batch 3--10 (tanpa label). Tabel~\ref{tab:drift} membandingkan RMSE $\ln c$ ($\approx$ galat relatif). Model fisika lebih baik pada 20 dari 45 pasangan (gas, batch). Ia membantu terutama di batch 7--9 untuk asetaldehida dan aseton, ketika regresi data-saja meledak (RMSE $\ln c$ 4--13 menjadi 2--3), dan menurunkan rerata RMSE aseton dari 2,73 ke 1,25. Ia memburuk di batch 3 untuk semua gas (mis.\ etanol 0,24$\to$0,52) dan untuk toluena.
+
+Pola menang--kalahnya konsisten antar-gas. Model fisika memburuk di batch 3 (semua gas) dan batch 10 (etanol 0,41$\to$1,44; asetaldehida 1,93$\to$4,37; toluena 0,72$\to$1,97). Ini dua batch tepat setelah lompatan drift: batch 3 adalah batch pertama tanpa label, sedangkan sebelum batch 10 sensor tidak dipakai selama 5~bulan \cite{vergara2012}. Prior kehalusan $\delta(b{+}1)\approx\delta(b)$ salah pada lompatan seperti itu, sedangkan regresi data-saja tidak membuat asumsi drift sama sekali. Sebaliknya, model fisika paling membantu di batch 8--9, padahal sebagian batch itu hanya berisi satu level konsentrasi (mis.\ etanol batch 8: 0,81$\to$0,19; aseton batch 8: 10,7$\to$2,5). Di batch ini drift-nya lambat, sehingga prior kehalusan benar.
+
+Sumber ambiguitasnya: transformasi $\delta_s(b)\to\delta_s(b)-\beta_s\kappa$, $\ln\hat c\to\ln\hat c+\kappa$ untuk seluruh batch $b$ tidak mengubah decoder. Pergeseran drift yang searah dengan vektor sensitivitas $\boldsymbol\beta$ tidak dapat dibedakan dari perubahan konsentrasi seluruh batch. Yang memisahkan keduanya hanyalah acuan $\delta(1)=0$ dan prior kehalusan, sehingga hasilnya hanya sebaik prior itu. Pada batch dengan satu level konsentrasi, $\kappa$ \emph{seluruhnya} ditentukan oleh prior, karena tidak ada variasi dalam batch yang dapat mengikat $\beta$. Pada batch dengan rentang di luar rentang latih (batch 7 dan 10: 1--2,5~ppmv sampai 1000~ppmv), hukum pangkat ikut diekstrapolasi.
+
+\begin{table}[t]\centering\caption{Bonus: RMSE $\ln c$ data-saja / decoder fisika per batch uji.}\label{tab:drift}
+{\tabsmall\setlength{\tabcolsep}{2pt}\input{tables/tb_drift.tex}}\end{table}
+
+
+\section{Diskusi}
+\textbf{Kapan fisika membantu?} Hasil P2 memperlihatkan kompromi yang diminta soal. Suku fisika adalah prior: bila label banyak, data sudah cukup dan prior yang bias hanya menarik solusi ke inversi model P1 (RMSE naik dari 31 ke 110~ppm). Bila label sangat sedikit, jaringan data-saja tidak dibatasi di 97\,\% rentang latih yang tak berlabel, dan prior yang bias pun lebih baik daripada tidak ada (182$\to$110~ppm, variansi seed turun tiga kali). Titik baliknya terletak di antara 3 dan 10\,\% label untuk model fisika ini. Batas bawah RMSE yang dapat dicapai fisika ditentukan oleh kualitas model fisika: inversi fisika 74~ppm pada validasi tetapi 116~ppm pada uji, sejalan dengan drift $g_0$ yang tercatat di Bagian~2 (Tabel~\ref{tab:r2}, kolom $\Delta g_0$). Membuang sensor yang buruk dari residual menurunkan batas ini ke 83~ppm. Perbaikan model fisika (misalnya $g_0$ yang boleh berubah lambat) adalah jalan yang lebih menjanjikan daripada menyetel $\lambda$.
+
+\textbf{Keterbatasan.} (1) Target P2 adalah konsentrasi chamber hasil model chamber, bukan konsentrasi terukur; galat model chamber ikut masuk ke ``kebenaran''. (2) Satu himpunan parameter P1 untuk 12~jam tidak menangkap drift; ch9/ch10 gagal diidentifikasi. (3) Rekonstruksi \texttt{Alf/Ahf} UCI 308 tidak identik ($r\approx0{,}9$). (4) P3 hanya diuji pada tiga sampel; model laten linear tidak menjelaskan efek aliran. (5) Bonus mengasumsikan kelas gas diketahui, dan kehalusan drift adalah asumsi kuat. (6) Kit starter dosen tidak tersedia; nama fungsi mengikuti teks soal.
+
+\textbf{Reproduksibilitas.} Semua algoritma Materi 1--3 ada di \texttt{sps.py} dan diverifikasi terhadap SciPy (selisih $\le3\times10^{-11}$, \texttt{verify\_sps.json}). Setiap bagian dijalankan dengan satu perintah \texttt{python eas\_pinn.py --part k}; seluruh tabel laporan dibangkitkan dari JSON oleh \texttt{make\_tables.py}.
+
+\section{Kesimpulan}
+(1) Desimasi 100$\to$1~Hz sah hanya dengan AA: garis 39,99~Hz teralias ke 13~mHz tepat di pita sinyal; FIR Kaiser 253 tap memberi redaman $\ge80$~dB. (2) Konstanta waktu sensor ($\tau^+$ 9--41~s, $\tau^-$ 24--70~s) jauh lebih besar daripada $\tau_c=12$~s, dan chamber tidak dapat dibedakan dari tunda murni pada data 1~Hz. (3) P1 mencapai median $R^2_{\rm uji}=0{,}875$; kegagalan kanal berasal dari drift baseline dan solusi persistensi \emph{multiple shooting}, yang berkurang dengan $W$ lebih panjang. (4) Pada P2 fisika membantu hanya saat label $\le3\,\%$ dan merugikan saat label banyak; batasnya ditentukan bias model fisika. (5) P3 mengidentifikasi $\tau$ relatif secara stabil (median CV 0,11), tetapi validasi frekuensi menolak model masukan laten linear murni. (6) Decoder drift membantu ketika drift lambat (batch 7--9) dan merugikan setelah lompatan drift (batch 3 dan 10); ambiguitas drift--konsentrasi di sepanjang arah $\boldsymbol\beta$ hanya diselesaikan oleh prior kehalusan.
+
+\section*{Pernyataan pemakaian alat bantu AI}
+Kami memakai asisten AI (Claude, Anthropic) untuk membantu menulis dan men-debug kode Python/PyTorch dan menyusun draf awal teks laporan. Semua angka di laporan dihasilkan oleh kode yang dikumpulkan (\texttt{results/*.json}; tabel dibangkitkan otomatis oleh \texttt{make\_tables.py}). Setiap anggota telah membaca, menjalankan ulang, dan memahami seluruh kode.
+
+\begin{thebibliography}{9}\footnotesize
+\bibitem{raissi2019} M. Raissi, P. Perdikaris, G. E. Karniadakis, ``Physics-informed neural networks,'' \emph{J. Comput. Phys.}, 378:686--707, 2019.
+\bibitem{karniadakis2021} G. E. Karniadakis \emph{et al.}, ``Physics-informed machine learning,'' \emph{Nat. Rev. Phys.}, 3(6):422--440, 2021.
+\bibitem{fonollosa2015} J. Fonollosa, S. Sheik, R. Huerta, S. Marco, ``Reservoir computing compensates slow response of chemosensor arrays\ldots,'' \emph{Sens. Actuators B}, 215:618--629, 2015.
+\bibitem{ziyatdinov2015} A. Ziyatdinov \emph{et al.}, ``Bioinspired early detection through gas flow modulation in chemo-sensory systems,'' \emph{Sens. Actuators B}, 206:538--547, 2015.
+\bibitem{vergara2012} A. Vergara \emph{et al.}, ``Chemical gas sensor drift compensation using classifier ensembles,'' \emph{Sens. Actuators B}, 166--167:320--329, 2012.
+\bibitem{rodriguez2014} I. Rodriguez-Lujan \emph{et al.}, ``On the calibration of sensor arrays for pattern recognition using the minimal number of experiments,'' \emph{Chemom. Intell. Lab. Syst.}, 130:123--134, 2014.
+\bibitem{savitzky1964} A. Savitzky, M. J. E. Golay, ``Smoothing and differentiation of data by simplified least squares procedures,'' \emph{Anal. Chem.}, 36(8):1627--1639, 1964.
+\bibitem{gustafsson1996} F. Gustafsson, ``Determining the initial states in forward-backward filtering,'' \emph{IEEE Trans. Signal Process.}, 44(4):988--992, 1996.
+\end{thebibliography}
+\end{document}

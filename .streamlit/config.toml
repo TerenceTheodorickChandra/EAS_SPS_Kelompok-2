@@ -1,0 +1,16 @@
+[global]
+# Matikan cache pesan websocket -> mencegah error "Cached ForwardMsg MISS"
+minCachedMessageSize = 1000000000
+
+[server]
+port = 8501
+maxUploadSize = 500
+runOnSave = true
+
+[theme]
+base = "light"
+primaryColor = "#e8742a"
+backgroundColor = "#eef1f6"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1e2a3d"
+font = "sans serif"

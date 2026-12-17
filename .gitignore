@@ -1,0 +1,7 @@
+# cache data besar (dibangkitkan ulang oleh eas_data.py)
+cache/
+__pycache__/
+*.pyc
+# log proses dari dasbor / run.py
+results/log_*.txt
+laporan/overleaf_eas.zip
